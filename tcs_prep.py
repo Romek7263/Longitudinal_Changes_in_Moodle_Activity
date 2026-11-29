@@ -2,164 +2,249 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from sklearn.compose import ColumnTransformer
+from sklearn.dummy import DummyRegressor
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import Ridge
-from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+from sklearn.metrics import mean_absolute_error, r2_score, root_mean_squared_error
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
+# Domain & data-shape constants
+STUDENT_ID_PREFIX = "S"
+HW_EVENT_NAMES = ("Quiz attempt started", "Quiz attempt submitted")
+HW_CONTEXT_PATTERN = r"^Quiz: Homework assignment \d+"
+MAX_HOMEWORKS = 12
+SECONDS_PER_HOUR = 3600.0
 
-def load_prepared_data(
-    data_dir="tcs_dataset/data",
-    years=(2021, 2022, 2023, 2024, 2025, 2026),
-    min_hws=3,
-    max_duration_hr=168,
-    deadline_quantile=0.95,
-):
-    """Build one clean, pre-exam student row per (course_run_id, actor_id)."""
-    data_dir = Path(data_dir)
-    events_list, grades_list = [], []
+# Model defaults
+RIDGE_ALPHA = 1.0
+RF_N_ESTIMATORS = 300
+RF_MAX_DEPTH = 6
+RANDOM_SEED = 42
 
-    for y in years:
-        ev = pd.read_parquet(data_dir / str(y) / "events.parquet")
-        ev = ev[ev["actor_id"].fillna("").str.startswith("S")].copy()
-        ev["year"] = y
-        events_list.append(ev)
 
-        gr = pd.read_csv(data_dir / str(y) / "grades.csv")
-        gr["year"] = y
-        grades_list.append(gr)
+def _load_yearly_tables(
+    data_dir: Path,
+    years: tuple[int, ...],
+    time_col: str,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Load and concatenate student events and grades across the given years."""
+    event_cols = ["course_run_id", time_col, "actor_id", "event_context", "event_name"]
+    events_frames: list[pd.DataFrame] = []
+    grades_frames: list[pd.DataFrame] = []
 
-    events = pd.concat(events_list, ignore_index=True)
-    grades = pd.concat(grades_list, ignore_index=True)
-    course_runs = pd.read_csv(data_dir / "course_runs.csv")
+    for year in years:
+        year_dir = data_dir / str(year)
 
-    # Auto-detect timestamp column
-    time_col = [c for c in events.columns if any(k in c.lower() for k in ["time", "date", "ts"])][0]
-    events[time_col] = pd.to_datetime(events[time_col])
+        year_events = pd.read_parquet(year_dir / "events.parquet", columns=event_cols)
+        student_mask = year_events["actor_id"].fillna("").str.startswith(STUDENT_ID_PREFIX)
+        events_frames.append(year_events[student_mask].assign(year=year))
 
-    # Strictly filter to Homework assignments 1-12 (no exams, midterms, or practice)
-    is_hw = events["event_context"].str.match(r"^Quiz: Homework assignment \d+", na=False)
-    hw_events = events[is_hw].copy()
+        year_grades = pd.read_csv(year_dir / "grades.csv")
+        grades_frames.append(year_grades.assign(year=year))
 
-    # Pair first start -> last submit per homework attempt
+    return (
+        pd.concat(events_frames, ignore_index=True),
+        pd.concat(grades_frames, ignore_index=True),
+    )
+
+
+def _summarize_homework_activity(
+    events: pd.DataFrame,
+    time_col: str,
+    min_hws: int,
+    max_duration_hr: float,
+    deadline_quantile: float,
+) -> pd.DataFrame:
+    """Compute per-student homework timing and submission consistency metrics."""
+    hw_events = events[
+        events["event_name"].isin(HW_EVENT_NAMES)
+        & events["event_context"].str.match(HW_CONTEXT_PATTERN, na=False)
+    ]
+
+    # Pair each student's first start and final submission per assignment
+    attempt_keys = ["course_run_id", "year", "actor_id", "event_context"]
     starts = (
         hw_events[hw_events["event_name"] == "Quiz attempt started"]
-        .groupby(["course_run_id", "year", "actor_id", "event_context"])[time_col]
+        .groupby(attempt_keys)[time_col]
         .min()
         .rename("start_time")
     )
-    submits = (
+    submissions = (
         hw_events[hw_events["event_name"] == "Quiz attempt submitted"]
-        .groupby(["course_run_id", "year", "actor_id", "event_context"])[time_col]
+        .groupby(attempt_keys)[time_col]
         .max()
         .rename("submit_time")
     )
 
-    paired = pd.concat([starts, submits], axis=1).dropna().reset_index()
-    paired["duration_hr"] = (paired["submit_time"] - paired["start_time"]).dt.total_seconds() / 3600.0
-    paired = paired[(paired["duration_hr"] > 0) & (paired["duration_hr"] <= max_duration_hr)].copy()
+    attempts = pd.concat([starts, submissions], axis=1).dropna().reset_index()
+    attempts["duration_hr"] = (
+        attempts["submit_time"] - attempts["start_time"]
+    ).dt.total_seconds() / SECONDS_PER_HOUR
+    attempts = attempts[
+        (attempts["duration_hr"] > 0) & (attempts["duration_hr"] <= max_duration_hr)
+    ]
 
-    # Estimate deadline per (course_run, homework) via quantile
-    deadlines = (
-        paired.groupby(["course_run_id", "event_context"])["submit_time"]
-        .quantile(deadline_quantile)
-        .rename("est_deadline")
+    # Approximate assignment deadline using an upper quantile of submission times
+    estimated_deadlines = attempts.groupby(["course_run_id", "event_context"])[
+        "submit_time"
+    ].transform("quantile", deadline_quantile)
+    attempts["hours_before_deadline"] = (
+        estimated_deadlines - attempts["submit_time"]
+    ).dt.total_seconds() / SECONDS_PER_HOUR
+
+    # Roll up to one row per student per course run
+    student_summary = attempts.groupby(
+        ["course_run_id", "year", "actor_id"], as_index=False
+    ).agg(
+        n_hws_submitted=("duration_hr", "count"),
+        median_hw_duration=("duration_hr", "median"),
+        median_hrs_before_dl=("hours_before_deadline", "median"),
     )
-    paired = paired.merge(deadlines, on=["course_run_id", "event_context"], how="left")
-    paired["hrs_before_dl"] = (paired["est_deadline"] - paired["submit_time"]).dt.total_seconds() / 3600.0
+    return student_summary[student_summary["n_hws_submitted"] >= min_hws]
 
-    # Aggregate to student level
-    student_activity = (
-        paired.groupby(["course_run_id", "year", "actor_id"])
-        .agg(
-            n_hws_submitted=("duration_hr", "count"),
-            median_hw_duration=("duration_hr", "median"),
-            median_hrs_before_dl=("hrs_before_dl", "median"),
+
+def _combine_track_column(df: pd.DataFrame, est_col: str, eng_col: str) -> pd.Series | None:
+    """Combine Estonian (_est) and English (_eng) columns if present."""
+    has_est = est_col in df.columns
+    has_eng = eng_col in df.columns
+    if has_est and has_eng:
+        return df[est_col].combine_first(df[eng_col])
+    if has_est:
+        return df[est_col]
+    if has_eng:
+        return df[eng_col]
+    return None
+
+
+def _clean_grades(grades: pd.DataFrame) -> pd.DataFrame:
+    """Merge Estonian (_est) and English (_eng) track columns into unified grade features."""
+    cleaned = grades.copy()
+    cleaned["final_exam_1"] = _combine_track_column(
+        cleaned, "final_exam_attempt_1_est", "final_exam_attempt_1_eng"
+    )
+
+    hw_cols: list[str] = []
+    for hw_num in range(1, MAX_HOMEWORKS + 1):
+        combined_hw = _combine_track_column(
+            cleaned, f"homework_{hw_num:02d}_est", f"homework_{hw_num:02d}_eng"
         )
-        .reset_index()
-    )
-    student_activity = student_activity[student_activity["n_hws_submitted"] >= min_hws]
+        if combined_hw is not None:
+            col_name = f"hw_{hw_num:02d}"
+            cleaned[col_name] = combined_hw
+            hw_cols.append(col_name)
 
-    # Combine _est and _eng grade columns
-    grades["final_exam_1"] = grades["final_exam_attempt_1_est"].combine_first(
-        grades["final_exam_attempt_1_eng"]
-    )
-    hw_cols = []
-    for i in range(1, 13):
-        col_est, col_eng = f"homework_{i:02d}_est", f"homework_{i:02d}_eng"
-        if col_est in grades.columns and col_eng in grades.columns:
-            combined = f"hw_{i:02d}"
-            grades[combined] = grades[col_est].combine_first(grades[col_eng])
-            hw_cols.append(combined)
-    grades["hw_mean"] = grades[hw_cols].mean(axis=1)
+    cleaned["hw_mean"] = cleaned[hw_cols].mean(axis=1) if hw_cols else np.nan
+    return cleaned[["course_run_id", "actor_id", "hw_mean", "final_exam_1"]]
 
-    prepared = (
-        student_activity
-        .merge(grades[["course_run_id", "actor_id", "hw_mean", "final_exam_1"]], on=["course_run_id", "actor_id"], how="inner")
-        .merge(course_runs[["course_run_id", "delivery_mode"]], on="course_run_id", how="left")
+
+def load_prepared_data(
+    data_dir: str | Path = "tcs_dataset/data",
+    years: tuple[int, ...] = (2021, 2022, 2023, 2024, 2025, 2026),
+    time_col: str = "event_time",
+    min_hws: int = 3,
+    max_duration_hr: float = 168.0,
+    deadline_quantile: float = 0.95,
+) -> pd.DataFrame:
+    """Build one clean, pre-exam feature row per (course_run_id, actor_id)."""
+    data_path = Path(data_dir)
+    events, raw_grades = _load_yearly_tables(data_path, years, time_col=time_col)
+    course_runs = pd.read_csv(data_path / "course_runs.csv")[
+        ["course_run_id", "delivery_mode"]
+    ]
+
+    activity = _summarize_homework_activity(
+        events,
+        time_col=time_col,
+        min_hws=min_hws,
+        max_duration_hr=max_duration_hr,
+        deadline_quantile=deadline_quantile,
+    )
+    grades = _clean_grades(raw_grades)
+
+    return (
+        activity.merge(grades, on=["course_run_id", "actor_id"], how="inner", validate="1:1")
+        .merge(course_runs, on="course_run_id", how="left", validate="m:1")
         .dropna(subset=["final_exam_1"])
         .sort_values(["year", "actor_id"])
         .reset_index(drop=True)
     )
-    return prepared
+
+
+def _build_preprocessor(
+    num_features: list[str],
+    cat_features: list[str],
+    scale_num: bool,
+) -> ColumnTransformer:
+    """Create a scikit-learn preprocessing pipeline for numeric and categorical features."""
+    num_steps: list[tuple[str, object]] = [("imputer", SimpleImputer(strategy="median"))]
+    if scale_num:
+        num_steps.append(("scaler", StandardScaler()))
+
+    cat_steps: list[tuple[str, object]] = [
+        ("imputer", SimpleImputer(strategy="most_frequent")),
+        ("encoder", OneHotEncoder(handle_unknown="ignore")),
+    ]
+
+    return ColumnTransformer([
+        ("num", Pipeline(num_steps), num_features),
+        ("cat", Pipeline(cat_steps), cat_features),
+    ])
 
 
 def evaluate_temporal_models(
-    df,
-    num_features,
-    cat_features=("delivery_mode",),
-    target="final_exam_1",
-    train_max_year=2024,
-    label="",
-):
-    """Train on years <= train_max_year, evaluate on years > train_max_year."""
-    num_features = list(num_features)
-    cat_features = list(cat_features)
-    features = num_features + cat_features
+    df: pd.DataFrame,
+    num_features: list[str] | tuple[str, ...],
+    cat_features: list[str] | tuple[str, ...] | None = ("delivery_mode",),
+    target: str = "final_exam_1",
+    train_max_year: int = 2024,
+    label: str = "",
+) -> pd.DataFrame:
+    """Train models on historical years (<= train_max_year) and evaluate on future years."""
+    num_cols = list(num_features)
+    cat_cols = list(cat_features) if cat_features else []
+    feature_cols = num_cols + cat_cols
 
-    train_df = df[df["year"] <= train_max_year].copy()
-    test_df = df[df["year"] > train_max_year].copy()
-    X_train, y_train = train_df[features], train_df[target]
-    X_test, y_test = test_df[features], test_df[target]
+    is_train = df["year"] <= train_max_year
+    X_train, y_train = df.loc[is_train, feature_cols], df.loc[is_train, target]
+    X_test, y_test = df.loc[~is_train, feature_cols], df.loc[~is_train, target]
 
-    def make_prep(scale=False):
-        num_steps = [("imputer", SimpleImputer(strategy="median"))]
-        if scale:
-            num_steps.append(("scaler", StandardScaler()))
-        return ColumnTransformer([
-            ("num", Pipeline(num_steps), num_features),
-            ("cat", Pipeline([
-                ("imputer", SimpleImputer(strategy="most_frequent")),
-                ("encoder", OneHotEncoder(handle_unknown="ignore")),
-            ]), cat_features),
-        ])
+    if X_train.empty or X_test.empty:
+        raise ValueError(
+            f"Train/test split is empty for train_max_year={train_max_year} "
+            f"(train rows={len(X_train)}, test rows={len(X_test)})."
+        )
 
     models = {
-        "Baseline (Train Mean)": None,
-        "Ridge Regression": Pipeline([("prep", make_prep(scale=True)), ("model", Ridge(alpha=1.0))]),
+        "Baseline (Train Mean)": DummyRegressor(strategy="mean"),
+        "Ridge Regression": Pipeline([
+            ("prep", _build_preprocessor(num_cols, cat_cols, scale_num=True)),
+            ("model", Ridge(alpha=RIDGE_ALPHA)),
+        ]),
         "Random Forest": Pipeline([
-            ("prep", make_prep(scale=False)),
-            ("model", RandomForestRegressor(n_estimators=300, max_depth=6, random_state=42, n_jobs=-1)),
+            ("prep", _build_preprocessor(num_cols, cat_cols, scale_num=False)),
+            ("model", RandomForestRegressor(
+                n_estimators=RF_N_ESTIMATORS,
+                max_depth=RF_MAX_DEPTH,
+                random_state=RANDOM_SEED,
+                n_jobs=-1,
+            )),
         ]),
     }
 
-    rows = []
-    for name, pipe in models.items():
-        if pipe is None:
-            preds = np.repeat(y_train.mean(), len(y_test))
-        else:
-            pipe.fit(X_train, y_train)
-            preds = pipe.predict(X_test)
+    results = []
+    for model_name, estimator in models.items():
+        estimator.fit(X_train, y_train)
+        preds = estimator.predict(X_test)
 
-        rows.append({
+        results.append({
             "Feature Set": label,
-            "Model": name,
+            "Model": model_name,
             "MAE": mean_absolute_error(y_test, preds),
-            "RMSE": np.sqrt(mean_squared_error(y_test, preds)),
+            "RMSE": root_mean_squared_error(y_test, preds),
             "R2": r2_score(y_test, preds),
             "Mean Bias (Actual - Pred)": (y_test - preds).mean(),
         })
 
-    return pd.DataFrame(rows).round(3)
+    return pd.DataFrame(results).round(3)
